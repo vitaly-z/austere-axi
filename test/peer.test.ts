@@ -113,7 +113,12 @@ before(async () => {
     const u = new URL(req.url ?? "", "http://stub");
     const m = /^\/api\/pages\/([^/]+)\/sync$/.exec(u.pathname);
     const creds = readProtocols(req.headers["sec-websocket-protocol"]);
-    if (!m || !creds.sync || creds.owner !== TOKEN || !stub.pages.has(m[1])) return socket.destroy();
+    if (!m || !creds.sync || creds.owner !== TOKEN) return socket.destroy();
+    if (!stub.pages.has(m[1])) {
+      // An expired or deleted page: a plain HTTP refusal.
+      const body = JSON.stringify({ error: { code: "invalid", message: "page not found" } });
+      return socket.end(`HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: ${body.length}\r\nconnection: close\r\n\r\n${body}`);
+    }
     wss.handleUpgrade(req, socket, head, (ws) => pageSocket(ws, m[1]));
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -325,6 +330,41 @@ test("offline: local review works, a reply is queued with a warning and replayed
     assert.deepEqual(replies, ["Done offline.", "Done online."], "each reply once, in order");
   } finally {
     stub.offline = false;
+    await cleanup(m);
+  }
+});
+
+test("Discard goes out as discardNote, a row discarded upstream never reaches the agent, and a page gone from the service stops its sync", async () => {
+  const f = file("discard.html");
+  const id = newPage();
+  addNote(id, "Ana", [{ kind: "message", text: "drop me" }]);
+  addNote(id, "Bo", [{ kind: "message", text: "keep me" }]);
+  addNote(id, "Cy", [{ kind: "message", text: "dropped upstream" }], "discarded");
+  const m = await machine({ [f]: { id, auto: false } });
+  try {
+    const sid = await open(m, f);
+    const notes = await until("the remote notes", () => remoteNotes(m, sid).then((n) => (n.length === 2 ? n : null)));
+    const t = (await m.api("GET", `/s/${sid}/transcript`)).data.entries as { id: string; items: { text: string }[] }[];
+    const idOf = (text: string) => (t.find((e) => e.items[0]?.text === text) as { id: string }).id;
+    assert.equal(notes.length, 2, "the note discarded upstream is on record, not in the panel");
+    await m.api("POST", `/s/${sid}/discard`, { ids: [idOf("drop me")] });
+    await m.api("POST", `/s/${sid}/release`, { ids: [idOf("keep me")] });
+    let r = await m.run("poll", f, "--timeout-ms", "5000");
+    assert.match(r.out, /keep me/, r.out);
+    assert.doesNotMatch(r.out, /drop me|dropped upstream/);
+    await until("discardNote on the page", () => stub.applied.some((a) => a.page === id && a.name === "discardNote"));
+    assert.equal((rowsOf(id).find((x) => x.type === "note" && x.author === "Ana") as NoteRow).state, "discarded");
+
+    // The page expires: the handshake answers 404, the reply stands locally with a warning, and nothing stays queued.
+    stub.pages.delete(id);
+    r = await m.run("reply", f, "--agent-reply", "Too late.");
+    assert.equal(field(r.out, "status"), "replied", r.out);
+    assert.match(field(r.out, "warning") ?? "", /answered 404: page not found/, r.out);
+    const db = new DatabaseSync(path.join(m.state, "hub.db"), { readOnly: true });
+    assert.equal((db.prepare("SELECT COUNT(*) AS n FROM cloud_queue").get() as { n: number }).n, 0);
+    db.close();
+    assert.match(fs.readFileSync(path.join(m.state, "server.log"), "utf8"), /sync-stopped \S+ .*404/);
+  } finally {
     await cleanup(m);
   }
 });

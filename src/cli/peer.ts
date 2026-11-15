@@ -396,8 +396,9 @@ export class Peer {
     }
     // Untrusted: rebuilt like a tailnet reviewer's note, with ids of our own.
     const items: NoteItem[] = row.items.map((it) => ({ ...reviewerItem({ ...it }), id: newId("i") }));
-    const hold = row.state === "discarded" || (!link.auto && row.state !== "released");
-    const entry = store.addUserBatch(s, items, { author: row.author || "Reviewer", hold, remote: key, at: row.at });
+    // A closed review takes no notes straight to the agent, as /send refuses a tailnet reviewer's: it holds them for the owner.
+    const hold = row.state === "discarded" || !!s.closedAt || (!link.auto && row.state !== "released");
+    const entry = store.addUserBatch(s, items, { author: row.author || "Reviewer", hold, remote: key, at: Math.min(row.at, Date.now()) });
     if (row.state === "discarded") store.discard(s, [entry.id]);
     return [entry];
   }

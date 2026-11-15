@@ -170,7 +170,7 @@ const COMMANDS: Record<string, CommandSpec> = {
   },
   reply: {
     usage: "reply <file> --agent-reply text | --agent-reply-file path|- [--cursor n]",
-    summary: "post a reply without polling; acknowledges feedback up to the cursor",
+    summary: "post a reply without polling; acknowledges feedback up to the cursor. On a published file the reply is also posted to the hosted page (a warning says when it is queued)",
     flags: {
       "agent-reply": "reply text: a small Markdown subset, a line or two",
       "agent-reply-file": "read the reply from a file, or - for stdin",
