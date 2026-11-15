@@ -5,7 +5,8 @@
 // with backoff up to 60 s; local review goes on as before.
 //
 // It pulls the rows after its cursor and applies `note` rows to the file's session: a new note
-// becomes a held remote note (queued at once on an --auto page, or when it arrives released),
+// becomes a held remote note unless its row arrives released (the page object releases at once
+// on an --auto page, so the page's current mode decides, not a copy of it in cloud.json),
 // and a note released or discarded on another machine is released or discarded here. The
 // cursor is saved only after the notes are on disk, so a crash between the two re-delivers,
 // and the row id (notes.remote_id) keeps a re-delivered note from being added twice.
@@ -28,6 +29,8 @@ import type { NoteItem, Session, SessionStore, UserEntry } from "./sessions.ts";
 import { SYNC_VERSION, mutation, parseServerFrame } from "../shared/sync.ts";
 import type { AckFrame, ClientPresence, MutationArgs, MutationName, NoteRow, PresenceStatus, PullFrame, ReceivedChanges, ServerPresence, ViewerHello } from "../shared/sync.ts";
 
+/** How long a new socket may take to open and finish its pull. */
+const PULL_TIMEOUT_MS = 30_000;
 const MAX_RETRY_MS = 60_000;
 /** How long `reply` waits for the service's ack before it reports the reply as queued. */
 const REPLY_WAIT_MS = 5_000;
@@ -51,7 +54,6 @@ interface Link {
   page: string;
   /** The session's file (canonical path). */
   file: string;
-  auto: boolean;
   ws: WebSocket | null;
   /** The socket's pull is done: rows arrive as they change. */
   live: boolean;
@@ -123,7 +125,7 @@ export class Peer {
   start(): void {
     const state = readCloud();
     if (!state.token) return;
-    for (const [file, e] of Object.entries(state.pages)) this.kick(this.link(e.id, file, e.auto), { pull: true });
+    for (const [file, e] of Object.entries(state.pages)) this.kick(this.link(e.id, file), { pull: true });
     for (const q of this.queued()) this.kick(this.link(q.page_id, q.file));
   }
 
@@ -187,13 +189,19 @@ export class Peer {
     clearTimeout(timer);
   }
 
-  /** The owner sent on or discarded these notes locally: tell the page, so other machines follow. */
+  /**
+   * The owner sent on or discarded these notes locally: tell the page, so other machines follow.
+   * Call it in the transaction that changed them, so the change and its mutation commit together.
+   */
   settled(entries: UserEntry[], name: "releaseNote" | "discardNote", s: Session): void {
     for (const e of entries) {
       if (!e.remoteId) continue;
       const cut = e.remoteId.indexOf("/");
       const page = e.remoteId.slice(0, cut);
-      this.flush(this.link(page, s.file), this.enqueue(page, s.file, name, { note: e.remoteId.slice(cut + 1) }));
+      const link = this.link(page, s.file);
+      // A page that is gone takes nothing more: its queue was dropped with it.
+      if (link.stopped) continue;
+      this.flush(link, this.enqueue(page, s.file, name, { note: e.remoteId.slice(cut + 1) }));
     }
   }
 
@@ -224,10 +232,16 @@ export class Peer {
     return warning;
   }
 
-  /** A new queued mutation goes out at once on an open socket; otherwise the socket opens and sends the queue. */
+  /**
+   * A new queued mutation goes out on an open socket, else the socket opens and sends the queue.
+   * After the current transaction: a mutation whose change rolled back is not in the queue.
+   */
   private flush(link: Link, q: QueueRow): void {
-    if (link.ws?.readyState === WebSocket.OPEN) this.send(link, q);
-    else this.kick(link);
+    setImmediate(() => {
+      if (!this.queued(link.page).some((x) => x.n === q.n)) return;
+      if (link.ws?.readyState === WebSocket.OPEN) this.send(link, q);
+      else this.kick(link);
+    });
   }
 
   close(): void {
@@ -244,17 +258,15 @@ export class Peer {
   private linkFor(file: string): Link | null {
     const state = readCloud();
     const e = state.token ? state.pages[file] : undefined;
-    return e ? this.link(e.id, file, e.auto) : null;
+    return e ? this.link(e.id, file) : null;
   }
 
-  /** @param auto the page's mode from cloud.json; undefined for a page it no longer maps (a file republished with --new) */
-  private link(page: string, file: string, auto?: boolean): Link {
+  private link(page: string, file: string): Link {
     let link = this.links.get(page);
     if (!link) {
       link = {
         page,
         file,
-        auto: !!auto,
         ws: null,
         live: false,
         pullWanted: false,
@@ -269,7 +281,7 @@ export class Peer {
         roster: new Map(),
       };
       this.links.set(page, link);
-    } else if (auto !== undefined) link.auto = auto;
+    }
     return link;
   }
 
@@ -304,6 +316,13 @@ export class Peer {
     link.ws = ws;
     link.live = false;
     link.sent.clear();
+    // A socket that opens but never finishes its pull would hold the link forever: drop it and retry.
+    setTimeout(() => {
+      if (link.ws !== ws || link.live) return;
+      link.lastError = `${base} did not answer within ${PULL_TIMEOUT_MS / 1000}s`;
+      this.drop(link, ws);
+      this.down(link);
+    }, PULL_TIMEOUT_MS).unref();
     ws.on("open", () => {
       const pull: PullFrame = { v: SYNC_VERSION, t: "pull", after: this.cursor(link.page) };
       ws.send(JSON.stringify(pull));
@@ -519,14 +538,15 @@ export class Peer {
     const key = remoteKey(link.page, row.id);
     const known = store.byRemote(s, key);
     if (known) {
-      // The hold is decided here: only a row that left `held` lets a held note go.
+      // The hold is decided here: only a row that left `held` lets a held note go, and never into a closed review.
       if (!known.held || row.state === "held") return [];
-      return row.state === "released" ? store.release(s, [known.id]) : store.discard(s, [known.id]);
+      if (row.state === "released") return s.closedAt ? [] : store.release(s, [known.id]);
+      return store.discard(s, [known.id]);
     }
     // Untrusted: rebuilt like a tailnet reviewer's note, with ids of our own.
     const items: NoteItem[] = row.items.map((it) => ({ ...reviewerItem({ ...it }), id: newId("i") }));
     // A closed review takes no notes straight to the agent, as /send refuses a tailnet reviewer's: it holds them for the owner.
-    const hold = row.state === "discarded" || !!s.closedAt || (!link.auto && row.state !== "released");
+    const hold = row.state !== "released" || !!s.closedAt;
     const entry = store.addUserBatch(s, items, { author: row.author || "Reviewer", hold, remote: key, at: Math.min(row.at, Date.now()) });
     if (row.state === "discarded") store.discard(s, [entry.id]);
     return [entry];

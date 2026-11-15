@@ -471,6 +471,31 @@ test("Discard goes out as discardNote, a row discarded upstream never reaches th
   }
 });
 
+test("a closed review holds remote notes, released rows too, and a replayed row does not release them", async () => {
+  const f = file("closed.html");
+  const id = newPage();
+  const m = await machine({ [f]: { id, auto: true } });
+  try {
+    const sid = await open(m, f);
+    await m.api("POST", `/s/${sid}/close`, {});
+    addNote(id, "Ana", [{ kind: "message", text: "after close" }], "released");
+    await m.run("feedback", f, "--peek");
+    assert.equal((await remoteNotes(m, sid))[0]?.held, true);
+
+    // Pull everything again, as after a crash before the cursor: the known note stays held.
+    await m.run("stop");
+    const db = new DatabaseSync(path.join(m.state, "hub.db"));
+    db.exec("DELETE FROM cloud_pages; DELETE FROM cloud_rows;");
+    db.close();
+    // feedback starts the server for a published file, and the server pulls from 0.
+    const r = await m.run("feedback", f, "--peek");
+    assert.doesNotMatch(r.out, /after close/, r.out);
+    assert.equal((await remoteNotes(m, sid))[0]?.held, true);
+  } finally {
+    await cleanup(m);
+  }
+});
+
 test("presence relay: hosted viewers reach the owner's review page; the owner's status and focus reach the hosted page; --no-presence keeps out", async () => {
   const f = file("presence.html");
   const quiet = file("quiet.html");

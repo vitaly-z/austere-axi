@@ -209,15 +209,19 @@ export class SessionStore {
     this.db.close();
   }
 
-  /** Run `fn` in one transaction: all of it is on disk, or none of it. */
+  /**
+   * Run `fn` in one transaction: all of it is on disk, or none of it. Inside another `tx` it is a
+   * savepoint, so a caller can commit a change and what it causes (a queued mutation) together.
+   */
   tx<T>(fn: () => T): T {
-    this.db.exec("BEGIN IMMEDIATE");
+    const nested = this.db.isTransaction;
+    this.db.exec(nested ? "SAVEPOINT tx" : "BEGIN IMMEDIATE");
     try {
       const out = fn();
-      this.db.exec("COMMIT");
+      this.db.exec(nested ? "RELEASE tx" : "COMMIT");
       return out;
     } catch (err) {
-      this.db.exec("ROLLBACK");
+      this.db.exec(nested ? "ROLLBACK TO tx; RELEASE tx" : "ROLLBACK");
       throw err;
     }
   }

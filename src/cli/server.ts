@@ -787,12 +787,17 @@ export async function runServer({
       const text = String(body.text || "").trim();
       if (!text) return send(res, 400, { error: "reply text is empty" });
       const acked = acknowledge(s, body, true);
-      const entry = store.addAgentReply(s, text);
+      // The reply and its addReply for a published file's hosted page commit together; when the page cannot take it yet, the reply stands here and the agent is told.
+      let pushed: Promise<string | undefined> = Promise.resolve(undefined);
+      const entry = store.tx(() => {
+        const e = store.addAgentReply(s, text);
+        pushed = peer.reply(s, text, { wait: true });
+        return e;
+      });
       s.workingSince = null;
       broadcastTranscript(s, [...acked, entry, ...s.transcript.filter((e) => e.role === "user" && e.doneAt === entry.at && !acked.includes(e))]);
       broadcastPresence(s);
-      // A published file's hosted page gets the reply too; when it cannot yet, the reply stands here and the agent is told.
-      const warning = await peer.reply(s, text, { wait: true });
+      const warning = await pushed;
       return send(res, 200, { ok: true, warning });
     }
 
@@ -832,8 +837,11 @@ export async function runServer({
       const after = seqParam(body.after);
       const acked = acknowledge(s, body, !!body.agentReply);
       if (body.agentReply) {
-        const entry = store.addAgentReply(s, String(body.agentReply).trim());
-        void peer.reply(s, entry.text);
+        const entry = store.tx(() => {
+          const e = store.addAgentReply(s, String(body.agentReply).trim());
+          void peer.reply(s, e.text);
+          return e;
+        });
         broadcastTranscript(s, [...acked, entry, ...s.transcript.filter((e) => e.role === "user" && e.doneAt === entry.at && !acked.includes(e))]);
       } else if (acked.length) broadcastTranscript(s, acked);
       s.workingSince = null;
@@ -1332,9 +1340,12 @@ export async function runServer({
     if ((sub === "/release" || sub === "/discard") && req.method === "POST") {
       const body = await readBody(req);
       const ids: string[] | null = Array.isArray(body.ids) ? body.ids.map(String) : sub === "/discard" && body.all ? null : [];
-      const done = sub === "/release" ? store.release(s, ids) : store.discard(s, ids);
-      // Notes from a hosted page: the page hears it too, so the owner's other machines follow.
-      peer.settled(done, sub === "/release" ? "releaseNote" : "discardNote", s);
+      // Notes from a hosted page: the page hears it too, so the owner's other machines follow. The change and its mutation commit together.
+      const done = store.tx(() => {
+        const d = sub === "/release" ? store.release(s, ids) : store.discard(s, ids);
+        peer.settled(d, sub === "/release" ? "releaseNote" : "discardNote", s);
+        return d;
+      });
       if (done.length) broadcastTranscript(s, done);
       if (sub === "/release") wake(s);
       broadcastPresence(s);
