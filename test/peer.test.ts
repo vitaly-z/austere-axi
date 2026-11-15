@@ -128,6 +128,10 @@ function hostedViewer(id: string, name: string) {
       hello.focus = statement;
       toViewers(p, { v: SYNC_VERSION, t: "focus", viewer: vid, statement }, vid);
     },
+    leave() {
+      p.viewers.delete(vid);
+      toViewers(p, { v: SYNC_VERSION, t: "bye", viewer: vid }, vid);
+    },
   };
 }
 
@@ -517,10 +521,25 @@ test("presence relay: hosted viewers reach the owner's review page; the owner's 
     assert.equal(roster.status, "writing");
     assert.equal(roster.focus, "root");
 
-    // The last review page closes: the owner leaves the page.
+    // The last review page closes while a poll keeps the socket open: the owner leaves the page.
+    const polling = m.run("poll", f, "--timeout-ms", "6000");
+    const listening = async () => {
+      const r = await fetch(`http://127.0.0.1:${m.port}/api/sessions`, { headers: { "x-austere-key": ownerHeaders(m.state)["x-austere-key"] } });
+      return ((await r.json()) as { sessions: { id: string; presence: string }[] }).sessions.some((x) => x.id === sid && x.presence === "listening");
+    };
+    await until("the poll listening", listening);
     local.close();
     second.close();
     await until("the owner gone from the page object", () => !p.viewers.has(self.viewer.id));
+    assert.ok(p.live.size > 0, "the poll keeps the socket");
+
+    // Ana leaves while no review page is open; the next one does not show her.
+    ana.leave();
+    const third = await reviewPage(m, sid);
+    await until("the owner back on the page", () => third.viewer.some((x) => x.t === "hello" && x.self));
+    assert.ok(!third.viewer.some((x) => x.t === "hello" && x.viewer.id === ana.id), "no stale chip for Ana");
+    third.close();
+    await polling;
 
     // A --no-presence page: pulled (its page row says so), never joined, and an open review page keeps no socket for it.
     const quietSid = await open(m, quiet);

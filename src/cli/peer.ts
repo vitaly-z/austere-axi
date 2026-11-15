@@ -130,7 +130,10 @@ export class Peer {
   /** A poll started listening on `s`, or the owner opened its review page: keep its page's socket open. */
   watch(s: Session): void {
     const link = this.linkFor(s.file);
-    if (link) this.kick(link);
+    if (!link) return;
+    this.kick(link);
+    // A socket already open for a poll joins now (join opens one otherwise).
+    this.join(link);
   }
 
   /** A poll on `s` ended, or a review page closed: its socket closes once nothing else needs it. */
@@ -139,7 +142,8 @@ export class Peer {
       if (link.file !== s.file) continue;
       if (link.joined && !this.host.viewing(s)) {
         this.sendFrame(link, { v: SYNC_VERSION, t: "bye" });
-        link.joined = false;
+        // Once it has left, the service sends no more presence: whoever leaves meanwhile would stay in the roster.
+        this.forget(link);
       }
       this.settle(link);
     }
@@ -157,13 +161,13 @@ export class Peer {
    * still be open, and the last page to close leaves the page (unwatch).
    */
   presenceFrom(s: Session, frame: ClientPresence): void {
+    const link = this.linkFor(s.file);
+    if (!link) return;
     const mine = this.local.get(s.file) ?? { status: "viewing", focus: null };
     if (frame.t === "hello" || frame.t === "status") mine.status = frame.status;
     else if (frame.t === "focus") mine.focus = frame.statement;
     else return;
     this.local.set(s.file, mine);
-    const link = this.linkFor(s.file);
-    if (!link) return;
     if (!link.joined) return this.join(link);
     // A local hello on a joined socket is a status: the service keeps the viewer id either way.
     if (frame.t === "focus") this.sendFrame(link, frame);
