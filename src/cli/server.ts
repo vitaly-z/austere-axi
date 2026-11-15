@@ -24,6 +24,7 @@ import type { Invite } from "./invites.ts";
 import { reviewerItem } from "./items.ts";
 import { hubPage, notesPage } from "./hub-page.ts";
 import { splitSpec } from "../shared/packs-meta.ts";
+import { Peer } from "./peer.ts";
 import crypto from "node:crypto";
 import zlib from "node:zlib";
 
@@ -271,6 +272,20 @@ export async function runServer({
   const graceTimers = new Map<string, ReturnType<typeof setTimeout>>(); // id -> timeout
   const byeAt = new Map<string, number>(); // id -> ms of last explicit tab close
   const browserSeen = new Set<string>();
+  // Hosted pages in cloud.json: their notes come in, the owner's Send/Discard and the agent's replies go out.
+  const peer = new Peer({
+    store,
+    log,
+    listening: (s) => {
+      const poll = polls.get(s.id);
+      return !!poll && !poll.done;
+    },
+    changed: (s, entries) => {
+      broadcastTranscript(s, entries);
+      wake(s);
+      broadcastPresence(s);
+    },
+  });
   // Render errors already sent per session, for one revision; a repeat or a second tab adds nothing.
   const renderReported = new Map<string, { revision: number; keys: Set<string> }>();
   let tailnet: Tailnet | null = null;
@@ -538,7 +553,7 @@ export async function runServer({
     const items: NoteItem[] = [];
     let end = false;
     for (const e of entries) {
-      for (const it of e.items || []) items.push(e.author ? { ...it, author: e.author } : it);
+      for (const it of e.items || []) items.push(e.author ? { ...it, author: e.author, ...(e.remote ? { remote: true } : {}) } : it);
       if (e.end) end = true;
     }
     // Ended only if it still is: a reviewer's end batch, the reviewer's end, or the owner's close. A replay to an agent that ended is not final.
@@ -599,6 +614,7 @@ export async function runServer({
     clearTimeout(graceTimers.get(s.id));
     graceTimers.delete(s.id);
     if (polls.get(s.id) === poll) polls.delete(s.id);
+    peer.unwatch(s);
     poll.res.on("finish", () => onDelivered?.());
     send(poll.res, 200, body);
     broadcastPresence(s);
@@ -751,6 +767,8 @@ export async function runServer({
       } satisfies OpenResponse);
     }
 
+    // A published page's notes may be waiting on the service: catch up first (for a file never opened here too).
+    if (route === "feedback") await peer.pull(file);
     const s = store.byFile(file);
     if (!s) return send(res, 404, { error: "no session for this file; open it first" });
 
@@ -762,7 +780,9 @@ export async function runServer({
       s.workingSince = null;
       broadcastTranscript(s, [...acked, entry, ...s.transcript.filter((e) => e.role === "user" && e.doneAt === entry.at && !acked.includes(e))]);
       broadcastPresence(s);
-      return send(res, 200, { ok: true });
+      // A published file's hosted page gets the reply too; when it cannot yet, the reply stands here and the agent is told.
+      const warning = await peer.reply(s, text, { wait: true });
+      return send(res, 200, { ok: true, warning });
     }
 
     if (route === "feedback") {
@@ -802,6 +822,7 @@ export async function runServer({
       const acked = acknowledge(s, body, !!body.agentReply);
       if (body.agentReply) {
         const entry = store.addAgentReply(s, String(body.agentReply).trim());
+        void peer.reply(s, entry.text);
         broadcastTranscript(s, [...acked, entry, ...s.transcript.filter((e) => e.role === "user" && e.doneAt === entry.at && !acked.includes(e))]);
       } else if (acked.length) broadcastTranscript(s, acked);
       s.workingSince = null;
@@ -830,10 +851,12 @@ export async function runServer({
       if (fresh.length) return deliver(s, poll);
       if (s.status === "ended") return send(res, 200, { status: "ended", endedBy: s.endedBy, closed: Boolean(s.closedAt) || undefined } satisfies PollResponse);
       polls.set(s.id, poll);
+      peer.watch(s);
       res.on("close", () => {
         if (!poll.done) {
           poll.done = true;
           if (polls.get(s.id) === poll) polls.delete(s.id);
+          peer.unwatch(s);
           clearTimeout(graceTimers.get(s.id));
           broadcastPresence(s);
         }
@@ -1293,6 +1316,8 @@ export async function runServer({
       const body = await readBody(req);
       const ids: string[] | null = Array.isArray(body.ids) ? body.ids.map(String) : sub === "/discard" && body.all ? null : [];
       const done = sub === "/release" ? store.release(s, ids) : store.discard(s, ids);
+      // Notes from a hosted page: the page hears it too, so the owner's other machines follow.
+      peer.settled(done, sub === "/release" ? "releaseNote" : "discardNote", s);
       if (done.length) broadcastTranscript(s, done);
       if (sub === "/release") wake(s);
       broadcastPresence(s);
@@ -1405,6 +1430,7 @@ export async function runServer({
       if (s && !poll.done) finishPoll(s, poll, { status: "interrupted", reason });
     }
     for (const id of watchers.keys()) unwatch(id);
+    peer.close();
     for (const server of listeners.values()) server.close();
     // Everything is already on disk; let a replacement server take the state dir at once.
     releaseLock();
@@ -1424,5 +1450,6 @@ export async function runServer({
   process.on("SIGINT", () => shutdown("SIGINT"));
   process.on("SIGTERM", () => shutdown("SIGTERM"));
   log("started", `v${VERSION}`, `pid=${process.pid}`);
+  peer.start();
   return { port, shutdown };
 }

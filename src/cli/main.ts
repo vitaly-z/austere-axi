@@ -259,9 +259,9 @@ const COMMANDS: Record<string, CommandSpec> = {
   publish: {
     usage: "publish <file> [--auto] [--no-presence] [--new] | publish list | publish rm <file|id>",
     summary:
-      "hosted share link on austere.kasat.xyz: uploads the page, its installed packs and the images beside it; again on the same file updates the same link. The only command that contacts the service; run it only when the user asks to share a page. Pages are invite-only and this version cannot invite reviewers yet, and hosted notes do not reach poll or feedback yet",
+      "hosted share link on austere.kasat.xyz: uploads the page, its installed packs and the images beside it; again on the same file updates the same link. The only command that publishes a page; run it only when the user asks to share a page. Afterwards the local server syncs the page: its notes reach poll and feedback marked remote: true, held for the owner unless --auto, and replies and the owner's Send/Discard go to the hosted page. Pages are invite-only and this version cannot invite reviewers yet",
     flags: {
-      auto: "record reviewers' notes as sent straight to the agent instead of held (applies to this publish)",
+      auto: "reviewers' notes go straight to the agent instead of held (applies to this publish)",
       "no-presence": "viewers do not see who else is on the page or what they clicked (applies to this publish)",
       new: "a fresh link instead of updating this file's",
     },
@@ -463,7 +463,7 @@ function describeItems(abs: string, items: NoteItem[]): Printed[] {
       // one malformed item must not hide the rest of the delivery, which the server already marked received
       o = { malformed: `could not read this ${typeof it?.kind === "string" ? it.kind : "feedback"} item` };
     }
-    return it?.author ? { from: it.author, ...o } : o;
+    return it?.author ? { from: it.author, ...(it.remote === true ? { remote: true } : {}), ...o } : o;
   });
 }
 
@@ -561,9 +561,9 @@ async function cmdReply(file: string | undefined, flags: Flags): Promise<void> {
   const text = await replyText(flags);
   if (!text) return usage('reply needs text: --agent-reply "..." or --agent-reply-file <path|->', "reply");
   await ensureServer();
-  const r = await request("POST", "/api/reply", { file: abs, text, cursor: seqFlag(flags, "cursor") }, { timeoutMs: 10_000 });
+  const r = await request<{ ok?: boolean; warning?: string; error?: string }>("POST", "/api/reply", { file: abs, text, cursor: seqFlag(flags, "cursor") }, { timeoutMs: 15_000 });
   if (r.status !== 200) return fail(r.data?.error || `reply failed (${r.status})`);
-  print({ status: "replied", file: abs });
+  print({ status: "replied", file: abs, warning: r.data?.warning });
 }
 
 async function cmdEnd(file: string | undefined): Promise<void> {
@@ -973,8 +973,10 @@ async function cmdFeedback(file: string | undefined, flags: Flags): Promise<void
   const opts = { all: !!flags.all, peek: !!flags.peek };
   let entries: FeedbackEntry[] | null = null;
   let status: string | null = null;
+  // A published file's hosted notes come in through the server: start it so it can catch up.
+  if (cloud.readCloud().pages[abs]) await ensureServer();
   if (await serverIfRunning()) {
-    const r = await request<FeedbackResponse>("POST", "/api/feedback", { file: abs, ...opts }, { timeoutMs: 10_000 });
+    const r = await request<FeedbackResponse>("POST", "/api/feedback", { file: abs, ...opts }, { timeoutMs: 15_000 });
     if (r.status === 200) {
       entries = r.data.entries;
       status = r.data.session.status;
@@ -1005,7 +1007,7 @@ async function cmdFeedback(file: string | undefined, flags: Flags): Promise<void
   }
   const items: Printed[] = [];
   for (const e of entries) {
-    for (const it of describeItems(abs, (e.items || []).map((x) => (e.author ? { ...x, author: e.author } : x)))) {
+    for (const it of describeItems(abs, (e.items || []).map((x) => (e.author ? { ...x, author: e.author, ...(e.remote ? { remote: true } : {}) } : x)))) {
       items.push(opts.all ? { sent: shortDate(e.at), status: e.status, ...it } : { sent: shortDate(e.at), ...it });
     }
   }
@@ -1227,7 +1229,7 @@ async function cmdPublish(args: string[], flags: Flags): Promise<void> {
       expires: r.expiresAt === null ? undefined : shortDate(r.expiresAt),
       packs: r.packs || undefined,
       images: r.images || undefined,
-      note: "The page is invite-only, and this version of austere-axi cannot invite reviewers yet. Notes on hosted pages do not reach poll or feedback yet. The page expires 30 days after the last publish.",
+      note: `The page is invite-only, and this version of austere-axi cannot invite reviewers yet. Reviewers' notes reach poll and feedback marked remote: true${r.auto ? "" : ", held until the owner sends them on in the review page"}. The page expires 30 days after the last publish.`,
       next: `${BIN} publish ${quote(sub)}${r.auto ? " --auto" : ""}${r.presence ? "" : " --no-presence"} again updates this link; ${BIN} publish rm ${quote(sub)} deletes it.`,
     });
   } catch (caught) {

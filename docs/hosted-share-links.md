@@ -182,13 +182,14 @@ austere-axi publish rm <file|id>              delete at once
 
 The access ticket adds `--invite <name>` (repeatable), `--expires`, `--unlisted`, `publish invites <file>` and `publish revoke <file> <name>`.
 
-Sync into local sessions (Q8, Q14). This runs in the local server, which `poll` already starts:
+Sync into local sessions (Q8, Q14). This runs in the local server (`src/cli/peer.ts`), which `poll` already starts:
 
-- For every session whose file has an entry in `cloud.json`, the server keeps one owner socket to the page object, while a `poll` is listening on that session, and once on server start so `feedback` sees notes that arrived while nothing was listening. Offline, it backs off (up to 60 s) and `poll` still works for local notes.
-- hub.db caches the page's current rows and one cursor per page. Each new `note` row becomes `SessionStore.addUserBatch(s, items, { author, hold: !auto })`, with `entry.remote = true`, de-duplicated by row id. The cursor is saved only after the session flushes, so a crash re-delivers rather than losing notes.
-- The hold decision is still made locally: a peer holds a remote note until it sees the note's row in state `released`. Send, Send all and Discard on a held remote note in the local side panel send `releaseNote` / `discardNote`, so a note released on one machine arrives released on the others.
-- `poll` and `feedback` output adds `remote: true` next to `from: <name>`.
-- `reply` on a published file also sends `addReply`. A failure there is reported as a warning, and the local reply stands. Mutations made offline are queued and replayed on reconnect; idempotency keys make the replay safe.
+- For every page in `cloud.json`, the server opens the owner socket while it has a reason to: once on server start, while a `poll` is listening on that file's session, for each `feedback` on the file (which starts the server and waits up to 5 s for the pull), and while queued mutations for the page wait for their ack. Then it closes it. Offline, it reconnects with backoff (1 s doubling to 60 s) and `poll` still works for local notes.
+- hub.db caches the page's current rows (`cloud_rows`) and one cursor per page (`cloud_pages`). Each new `note` row becomes `SessionStore.addUserBatch(s, items, { author, hold: !auto, remote })`, with `entry.remote = true`, its items rebuilt with `reviewerItem`, de-duplicated by row id (`notes.remote_id`, `<pageId>/<noteId>`). The cursor is saved only after the notes are on disk, so a crash re-delivers rather than losing notes. `reply` and `acl` rows are cached, not applied: a reply sent from another machine is not added to this machine's transcript.
+- The hold decision is still made locally: a peer holds a remote note until it sees the note's row in state `released`. Send, Send all and Discard on a held remote note in the local side panel send `releaseNote` / `discardNote`, so a note released on one machine arrives released on the others. A row that arrives `discarded` is recorded as discarded.
+- `poll` and `feedback` output adds `remote: true` next to `from: <name>`; the hub's Notes view marks the note "hosted page".
+- `reply` and `poll --agent-reply` on a published file also send `addReply`. `reply` waits up to 5 s for the ack; when the reply is still queued or was refused, it prints a `warning`, and the local reply stands. Mutations made offline are queued in hub.db (`cloud_queue`; `clientId` and the next `n` in `cloud_meta`) and replayed on reconnect; idempotency keys make the replay safe.
+- A handshake refused with 403, 404, 410 or 426, or a 1008 close, stops syncing that page until the server restarts, with the reason in `server.log`. A page that is gone (404, 410, deleted) drops its queued mutations. 429 waits for `Retry-After`.
 
 > **Replaced** (Q13, Q14): "one long-poll loop against `GET /api/pages/:id/notes`", the per-page `cursor` in `cloud.json` (it moved to hub.db), "de-duplicated by `(pageId, seq)`", and "`reply` … also calls `POST /api/pages/:id/replies`".
 

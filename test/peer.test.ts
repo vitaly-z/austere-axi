@@ -1,0 +1,330 @@
+// The local server as a sync peer of hosted pages, against a stub page object: rows after a
+// cursor, live changes, mutations acked once per (clientId, n). Covers held and --auto remote
+// notes in poll and feedback, Send on one machine reaching another, a crash between the notes
+// and the cursor, offline local review, and replies pushed live and replayed after being offline.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { after, before, test } from "node:test";
+import type { AddressInfo } from "node:net";
+import { WebSocketServer } from "ws";
+import type { WebSocket } from "ws";
+import { freePort } from "./port.ts";
+import { ownerHeaders } from "./owner.ts";
+import { SUBPROTOCOL, SYNC_VERSION, parseClientFrame, readProtocols } from "../src/shared/sync.ts";
+import type { AckFrame, MutationArgs, NoteItem, NoteRow, ReplyRow, Row } from "../src/shared/sync.ts";
+
+const tmp = (p: string) => fs.mkdtempSync(path.join(os.tmpdir(), p));
+const WORK = tmp("austere-peer-work-");
+const BASE_ENV = { ...process.env, AUSTERE_AXI_NO_TAILSCALE: "1", AUSTERE_AXI_NO_OPEN: "1", OPENUI_TELEMETRY_DISABLED: "1", AUSTERE_AXI_SYNC_RETRY_MS: "200" };
+const TOKEN = crypto.randomBytes(32).toString("base64url");
+const page = (title: string) =>
+  `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title>\n<script src="https://cdn.jsdelivr.net/npm/austere-axi@0/dist/austere.js"></script></head>\n<body><script type="text/openui">\nroot = TextContent("hello")\n</script></body></html>\n`;
+
+// ── stub page objects ──
+
+interface StubPage {
+  seq: number;
+  rows: Map<string, Row>;
+  acks: Map<string, AckFrame>;
+  live: Set<WebSocket>;
+}
+
+const stub = {
+  pages: new Map<string, StubPage>(),
+  /** Handshakes are dropped, as when the machine is offline. */
+  offline: false,
+  /** Every mutation applied, once per (clientId, n). */
+  applied: [] as { page: string; name: string; args: unknown }[],
+  sockets: new Set<WebSocket>(),
+};
+let CLOUD = "";
+let server: http.Server;
+const wss = new WebSocketServer({ noServer: true, handleProtocols: (p) => (p.has(SUBPROTOCOL) ? SUBPROTOCOL : false) });
+
+function newPage(): string {
+  const id = crypto.randomBytes(16).toString("base64url");
+  stub.pages.set(id, { seq: 0, rows: new Map(), acks: new Map(), live: new Set() });
+  return id;
+}
+
+/** Writes a row at the page's next seq and sends it to every live socket. */
+function put(id: string, row: Omit<NoteRow, "v" | "seq"> | Omit<ReplyRow, "v" | "seq">): Row {
+  const p = stub.pages.get(id) as StubPage;
+  const full = { ...row, v: SYNC_VERSION, seq: ++p.seq } as Row;
+  p.rows.set(`${full.type}:${full.id}`, full);
+  for (const ws of p.live) ws.send(JSON.stringify({ v: SYNC_VERSION, t: "changes", rows: [full], cursor: p.seq }));
+  return full;
+}
+
+function addNote(id: string, author: string, items: NoteItem[], state: NoteRow["state"] = "held"): string {
+  const note = crypto.randomBytes(9).toString("base64url");
+  put(id, { type: "note", id: note, author, items, at: Date.now(), state });
+  return note;
+}
+
+const rowsOf = (id: string) => [...(stub.pages.get(id) as StubPage).rows.values()];
+
+function pageSocket(ws: WebSocket, id: string) {
+  const p = stub.pages.get(id) as StubPage;
+  stub.sockets.add(ws);
+  ws.on("close", () => {
+    p.live.delete(ws);
+    stub.sockets.delete(ws);
+  });
+  ws.on("message", (data) => {
+    const parsed = parseClientFrame(data.toString());
+    assert.ok(parsed.ok, `the CLI sent a frame the schema rejects: ${data.toString()}`);
+    const f = parsed.value;
+    if (f.t === "pull") {
+      const rows = [...p.rows.values()].filter((r) => r.seq > f.after).sort((a, b) => a.seq - b.seq);
+      ws.send(JSON.stringify({ v: SYNC_VERSION, t: "changes", rows, cursor: p.seq }));
+      p.live.add(ws);
+      return;
+    }
+    if (f.t !== "mutation") return;
+    const key = `${f.clientId}:${f.n}`;
+    const known = p.acks.get(key);
+    if (known) return ws.send(JSON.stringify(known));
+    const ack: AckFrame = { v: SYNC_VERSION, t: "ack", clientId: f.clientId, n: f.n };
+    p.acks.set(key, ack);
+    stub.applied.push({ page: id, name: f.name, args: f.args });
+    ws.send(JSON.stringify(ack));
+    if (f.name === "releaseNote" || f.name === "discardNote") {
+      const note = p.rows.get(`note:${(f.args as MutationArgs["releaseNote"]).note}`) as NoteRow;
+      if (note.state === "held") put(id, { ...note, state: f.name === "releaseNote" ? "released" : "discarded" });
+    }
+    if (f.name === "addReply") put(id, { type: "reply", id: crypto.randomBytes(9).toString("base64url"), text: (f.args as MutationArgs["addReply"]).text, at: Date.now() });
+  });
+}
+
+before(async () => {
+  server = http.createServer((_req, res) => {
+    res.writeHead(404);
+    res.end();
+  });
+  server.on("upgrade", (req, socket, head) => {
+    if (stub.offline) return socket.destroy();
+    const u = new URL(req.url ?? "", "http://stub");
+    const m = /^\/api\/pages\/([^/]+)\/sync$/.exec(u.pathname);
+    const creds = readProtocols(req.headers["sec-websocket-protocol"]);
+    if (!m || !creds.sync || creds.owner !== TOKEN || !stub.pages.has(m[1])) return socket.destroy();
+    wss.handleUpgrade(req, socket, head, (ws) => pageSocket(ws, m[1]));
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  CLOUD = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+});
+
+after(() => {
+  for (const ws of stub.sockets) ws.terminate();
+  wss.close();
+  server.close();
+  fs.rmSync(WORK, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+});
+
+function goOffline() {
+  stub.offline = true;
+  for (const ws of stub.sockets) ws.terminate();
+}
+
+// ── a machine: state dir, port, cloud.json ──
+
+interface Machine {
+  state: string;
+  port: number;
+  run: (...args: string[]) => Promise<{ code: number | null; out: string }>;
+  api: (method: string, route: string, body?: unknown) => Promise<{ status: number; data: Record<string, unknown> }>;
+}
+
+async function machine(pages: Record<string, { id: string; auto: boolean }>): Promise<Machine> {
+  const state = tmp("austere-peer-state-");
+  fs.writeFileSync(path.join(state, "cloud.json"), JSON.stringify({ url: CLOUD, token: TOKEN, pages }), { mode: 0o600 });
+  const port = await freePort();
+  const env = { ...BASE_ENV, AUSTERE_AXI_STATE_DIR: state, AUSTERE_AXI_PORT: String(port) };
+  const run = (...args: string[]) =>
+    new Promise<{ code: number | null; out: string }>((resolve) => {
+      const child = spawn(process.execPath, ["src/cli/main.ts", ...args], { env });
+      let out = "";
+      child.stdout.on("data", (c: Buffer) => (out += c));
+      child.on("close", (code) => resolve({ code, out }));
+    });
+  const api = async (method: string, route: string, body?: unknown) => {
+    const res = await fetch(`http://127.0.0.1:${port}${route}`, {
+      method,
+      headers: { ...ownerHeaders(state), host: `127.0.0.1:${port}`, origin: `http://127.0.0.1:${port}`, "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    return { status: res.status, data: (await res.json()) as Record<string, unknown> };
+  };
+  return { state, port, run, api };
+}
+
+async function cleanup(...ms: Machine[]) {
+  for (const m of ms) {
+    await m.run("stop");
+    fs.rmSync(m.state, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+}
+
+function file(name: string): string {
+  const f = path.join(WORK, name);
+  fs.writeFileSync(f, page(name));
+  return fs.realpathSync(f);
+}
+
+/** Opens the file's review on `m` (starting its server) and returns the session id. */
+async function open(m: Machine, f: string): Promise<string> {
+  const r = await m.run(f, "--no-open");
+  assert.equal(r.code, 0, r.out);
+  return (/\/s\/([a-f0-9]{12})/.exec(r.out) as RegExpExecArray)[1];
+}
+
+/** The session's remote notes, as the owner's review page gets them. */
+async function remoteNotes(m: Machine, sid: string): Promise<{ id: string; held?: boolean; remote?: boolean }[]> {
+  const r = await m.api("GET", `/s/${sid}/transcript`);
+  return (r.data.entries as { id: string; held?: boolean; remote?: boolean }[]).filter((e) => e.remote);
+}
+
+async function until<T>(what: string, fn: () => T | Promise<T>, ms = 10_000): Promise<NonNullable<T>> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const v = await fn();
+    if (v) return v;
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+const field = (out: string, name: string) => new RegExp(`^${name}: (.*)$`, "m").exec(out)?.[1];
+
+// ── tests ──
+
+test("a held remote note stays out of poll until Send; an --auto note arrives at once; both are marked remote", async () => {
+  const held = file("held.html");
+  const auto = file("auto.html");
+  const heldPage = newPage();
+  const autoPage = newPage();
+  const m = await machine({ [held]: { id: heldPage, auto: false }, [auto]: { id: autoPage, auto: true } });
+  try {
+    const heldNote = addNote(heldPage, "Ana", [{ kind: "annotation", target: "root", note: "Why now?" }]);
+    addNote(autoPage, "Bo", [{ kind: "message", text: "Ship it" }], "released");
+    const sid = await open(m, held);
+    await open(m, auto);
+
+    let r = await m.run("poll", held, "--timeout-ms", "1500");
+    assert.equal(field(r.out, "status"), "timeout", r.out);
+
+    // feedback catches up on its own, without a listening poll.
+    r = await m.run("feedback", auto, "--peek");
+    assert.match(r.out, /from: Bo\n\s+remote: true/, r.out);
+    r = await m.run("poll", auto, "--timeout-ms", "5000");
+    assert.equal(field(r.out, "status"), "feedback", r.out);
+    assert.match(r.out, /message: Ship it/);
+    assert.match(r.out, /remote: true/);
+
+    // Send in the side panel: released here, and on the page object.
+    const [note] = await until("the held note", () => remoteNotes(m, sid).then((n) => (n.length ? n : null)));
+    assert.equal(note.held, true);
+    const sent = await m.api("POST", `/s/${sid}/release`, { ids: [note.id] });
+    assert.equal(sent.data.count, 1);
+    r = await m.run("poll", held, "--timeout-ms", "5000");
+    assert.equal(field(r.out, "status"), "feedback", r.out);
+    assert.match(r.out, /from: Ana\n\s+remote: true/);
+    assert.match(r.out, /Why now\?/);
+    await until("releaseNote on the page", () => stub.applied.some((a) => a.page === heldPage && a.name === "releaseNote"));
+    assert.equal((rowsOf(heldPage).find((x) => x.id === heldNote) as NoteRow).state, "released");
+  } finally {
+    await cleanup(m);
+  }
+});
+
+test("Send on machine A arrives released on machine B", async () => {
+  const f = file("shared.html");
+  const id = newPage();
+  addNote(id, "Ana", [{ kind: "message", text: "From the hosted page" }]);
+  const a = await machine({ [f]: { id, auto: false } });
+  const b = await machine({ [f]: { id, auto: false } });
+  try {
+    const sidA = await open(a, f);
+    await open(b, f);
+    // B listens; its socket stays open for live rows.
+    const waiting = b.run("poll", f, "--timeout-ms", "15000");
+    const [note] = await until("the held note on A", () => remoteNotes(a, sidA).then((n) => (n.length ? n : null)));
+    await a.api("POST", `/s/${sidA}/release`, { ids: [note.id] });
+    const r = await waiting;
+    assert.equal(field(r.out, "status"), "feedback", r.out);
+    assert.match(r.out, /From the hosted page/);
+    assert.match(r.out, /remote: true/);
+  } finally {
+    await cleanup(a, b);
+  }
+});
+
+test("a crash after the notes but before the cursor delivers each note once", async () => {
+  const f = file("crash.html");
+  const id = newPage();
+  addNote(id, "Ana", [{ kind: "message", text: "first" }], "released");
+  addNote(id, "Bo", [{ kind: "message", text: "second" }], "released");
+  const m = await machine({ [f]: { id, auto: true } });
+  try {
+    await open(m, f);
+    let r = await m.run("feedback", f, "--peek");
+    assert.match(r.out, /second/, r.out);
+    await m.run("stop");
+
+    // What a crash leaves: the first note committed, the second not, the cursor not saved.
+    const db = new DatabaseSync(path.join(m.state, "hub.db"));
+    const second = db.prepare("SELECT id FROM notes WHERE items LIKE '%second%'").get() as { id: string };
+    db.prepare("DELETE FROM items WHERE entry_id = ?").run(second.id);
+    db.prepare("DELETE FROM notes WHERE id = ?").run(second.id);
+    db.exec("DELETE FROM cloud_pages; DELETE FROM cloud_rows;");
+    db.close();
+
+    await open(m, f);
+    r = await m.run("poll", f, "--timeout-ms", "5000");
+    assert.equal(field(r.out, "status"), "feedback", r.out);
+    assert.equal(r.out.match(/message: first/g)?.length, 1, r.out);
+    assert.equal(r.out.match(/message: second/g)?.length, 1, r.out);
+    const cursor = field(r.out, "cursor") as string;
+    r = await m.run("poll", f, "--cursor", cursor, "--timeout-ms", "1500");
+    assert.equal(field(r.out, "status"), "timeout", "nothing comes twice");
+  } finally {
+    await cleanup(m);
+  }
+});
+
+test("offline: local review works, a reply is queued with a warning and replayed once; online replies go out at once", async () => {
+  const f = file("offline.html");
+  const id = newPage();
+  const m = await machine({ [f]: { id, auto: false } });
+  goOffline();
+  try {
+    const sid = await open(m, f);
+    const sent = await m.api("POST", `/s/${sid}/send`, { items: [{ kind: "message", text: "local note" }] });
+    assert.equal(sent.status, 200);
+    const started = Date.now();
+    let r = await m.run("poll", f, "--timeout-ms", "5000");
+    assert.equal(field(r.out, "status"), "feedback", r.out);
+    assert.match(r.out, /local note/);
+    assert.ok(Date.now() - started < 4000, "the service being down does not slow poll");
+
+    r = await m.run("reply", f, "--agent-reply", "Done offline.");
+    assert.equal(r.code, 0, r.out);
+    assert.match(field(r.out, "warning") ?? "", /queued/, r.out);
+
+    stub.offline = false;
+    await until("the queued reply on the page", () => rowsOf(id).some((x) => x.type === "reply"), 15_000);
+    r = await m.run("reply", f, "--agent-reply", "Done online.");
+    assert.equal(field(r.out, "warning"), undefined, r.out);
+    const replies = rowsOf(id).filter((x): x is ReplyRow => x.type === "reply").map((x) => x.text);
+    assert.deepEqual(replies, ["Done offline.", "Done online."], "each reply once, in order");
+  } finally {
+    stub.offline = false;
+    await cleanup(m);
+  }
+});
