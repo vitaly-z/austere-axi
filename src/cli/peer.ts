@@ -12,6 +12,11 @@
 //
 // Send and Discard on a remote note, and agent replies, go out as mutations from one queue in
 // hub.db with its own clientId and n, re-sent after a reconnect until acknowledged.
+//
+// Presence (Q17): while the owner has the file's review page open, the socket stays open and
+// joins as a viewer (role owner, name `Owner`) unless the page was published --no-presence. The
+// presence frames it receives go to the local page unchanged (the server's `viewer` SSE event),
+// and the local page's status and focus go on to the page object. Nothing of it is stored.
 import crypto from "node:crypto";
 import WebSocket from "ws";
 import { cloudUrl, onRefusal, ownerSocket, readCloud } from "./cloud.ts";
@@ -21,7 +26,7 @@ import { msEnv } from "./paths.ts";
 import { newId } from "./sessions.ts";
 import type { NoteItem, Session, SessionStore, UserEntry } from "./sessions.ts";
 import { SYNC_VERSION, mutation, parseServerFrame } from "../shared/sync.ts";
-import type { AckFrame, MutationArgs, MutationName, NoteRow, PullFrame, ReceivedChanges } from "../shared/sync.ts";
+import type { AckFrame, ClientPresence, MutationArgs, MutationName, NoteRow, PresenceStatus, PullFrame, ReceivedChanges, ServerPresence, ViewerHello } from "../shared/sync.ts";
 
 const MAX_RETRY_MS = 60_000;
 /** How long `reply` waits for the service's ack before it reports the reply as queued. */
@@ -35,6 +40,10 @@ export interface PeerHost {
   listening: (s: Session) => boolean;
   /** Rows from the service added, released or discarded these notes. */
   changed: (s: Session, entries: UserEntry[]) => void;
+  /** Whether the owner has this session's review page open. */
+  viewing: (s: Session) => boolean;
+  /** A presence frame from the page object, for the owner's review page. */
+  relay: (s: Session, frame: ServerPresence) => void;
 }
 
 /** One hosted page and its owner socket. */
@@ -58,6 +67,12 @@ interface Link {
   lastError: string;
   /** Why the service will not sync this page (refused, closed with 1008, deleted); null while it does. */
   stopped: string | null;
+  /** The page row's `presence`; true until a row says otherwise. */
+  presence: boolean;
+  /** The socket has sent `hello`: it is a viewer. */
+  joined: boolean;
+  /** Who is on the page, as their latest `hello` (our own marked `self`), with status and focus kept current. */
+  roster: Map<string, ViewerHello>;
 }
 
 interface QueueRow {
@@ -81,6 +96,8 @@ export class Peer {
   clientId: string;
   firstDelay = msEnv("AUSTERE_AXI_SYNC_RETRY_MS", 1000) || 1000;
   closed = false;
+  /** The owner's own status and focus, per file, from the local review page. */
+  local = new Map<string, { status: PresenceStatus; focus: string | null }>();
 
   constructor(host: PeerHost) {
     this.host = host;
@@ -110,15 +127,47 @@ export class Peer {
     for (const q of this.queued()) this.kick(this.link(q.page_id, q.file));
   }
 
-  /** A poll started listening on `s`: keep its page's socket open. */
+  /** A poll started listening on `s`, or the owner opened its review page: keep its page's socket open. */
   watch(s: Session): void {
     const link = this.linkFor(s.file);
     if (link) this.kick(link);
   }
 
-  /** A poll on `s` ended: its socket closes once nothing else needs it. */
+  /** A poll on `s` ended, or a review page closed: its socket closes once nothing else needs it. */
   unwatch(s: Session): void {
-    for (const link of this.links.values()) if (link.file === s.file) this.settle(link);
+    for (const link of this.links.values()) {
+      if (link.file !== s.file) continue;
+      if (link.joined && !this.host.viewing(s)) {
+        this.sendFrame(link, { v: SYNC_VERSION, t: "bye" });
+        link.joined = false;
+      }
+      this.settle(link);
+    }
+  }
+
+  /** The hosted viewers of `s`'s page, as `hello` frames for a review page that just connected. */
+  roster(s: Session): ViewerHello[] {
+    const link = this.linkFor(s.file);
+    return link ? [...link.roster.values()] : [];
+  }
+
+  /**
+   * The owner's review page sent its own presence. `hello` and `status` carry its status, `focus`
+   * its last click; they go on when the socket has joined. `bye` is not passed on: another tab may
+   * still be open, and the last page to close leaves the page (unwatch).
+   */
+  presenceFrom(s: Session, frame: ClientPresence): void {
+    const mine = this.local.get(s.file) ?? { status: "viewing", focus: null };
+    if (frame.t === "hello" || frame.t === "status") mine.status = frame.status;
+    else if (frame.t === "focus") mine.focus = frame.statement;
+    else return;
+    this.local.set(s.file, mine);
+    const link = this.linkFor(s.file);
+    if (!link) return;
+    if (!link.joined) return this.join(link);
+    // A local hello on a joined socket is a status: the service keeps the viewer id either way.
+    if (frame.t === "focus") this.sendFrame(link, frame);
+    else this.sendFrame(link, { v: SYNC_VERSION, t: "status", status: mine.status });
   }
 
   /** Catch up before `feedback` reads `file`: wait (at most `ms`) for a pull of its page. */
@@ -198,7 +247,23 @@ export class Peer {
   private link(page: string, file: string, auto?: boolean): Link {
     let link = this.links.get(page);
     if (!link) {
-      link = { page, file, auto: !!auto, ws: null, live: false, pullWanted: false, pulls: [], sent: new Set(), retry: null, delay: this.firstDelay, lastError: "", stopped: null };
+      link = {
+        page,
+        file,
+        auto: !!auto,
+        ws: null,
+        live: false,
+        pullWanted: false,
+        pulls: [],
+        sent: new Set(),
+        retry: null,
+        delay: this.firstDelay,
+        lastError: "",
+        stopped: null,
+        presence: this.cachedPresence(page),
+        joined: false,
+        roster: new Map(),
+      };
       this.links.set(page, link);
     } else if (auto !== undefined) link.auto = auto;
     return link;
@@ -209,6 +274,7 @@ export class Peer {
     if (link.pullWanted || link.pulls.length) return true;
     const s = this.host.store.byFile(link.file);
     if (s && this.host.listening(s)) return true;
+    if (s && link.presence && this.host.viewing(s)) return true;
     return this.queued(link.page).length > 0;
   }
 
@@ -275,6 +341,7 @@ export class Peer {
       link.ws = null;
       link.live = false;
       link.sent.clear();
+      this.forget(link);
     }
   }
 
@@ -307,6 +374,7 @@ export class Peer {
     link.ws = null;
     link.live = false;
     link.sent.clear();
+    this.forget(link);
     // After a 1008 close a client does not reconnect on its own.
     if (code === 1008) return this.stop(link, `the service closed the page's socket: ${reason || "policy violation"}`);
     if (code !== 1000 && code !== 1005) link.lastError ||= `the connection closed (${code}${reason ? `: ${reason}` : ""})`;
@@ -332,6 +400,56 @@ export class Peer {
     if (link.ws && link.live && !link.sent.size && !this.wanted(link)) this.drop(link, link.ws);
   }
 
+  // ── presence ──
+
+  /** Join as a viewer when the owner's review page is open, the socket has pulled, and the page has presence. */
+  private join(link: Link): void {
+    const s = this.host.store.byFile(link.file);
+    if (link.joined || !link.presence || !s || !this.host.viewing(s)) return;
+    if (!link.live || link.ws?.readyState !== WebSocket.OPEN) return this.kick(link);
+    const mine = this.local.get(link.file) ?? { status: "viewing", focus: null };
+    link.joined = true;
+    this.sendFrame(link, { v: SYNC_VERSION, t: "hello", status: mine.status });
+    if (mine.focus) this.sendFrame(link, { v: SYNC_VERSION, t: "focus", statement: mine.focus });
+  }
+
+  private sendFrame(link: Link, frame: ClientPresence): void {
+    if (link.ws?.readyState === WebSocket.OPEN) link.ws.send(JSON.stringify(frame));
+  }
+
+  /** A presence frame from the page object: kept in the roster, and passed on unchanged. */
+  private presenceTo(link: Link, f: ServerPresence): void {
+    if (f.t === "hello") link.roster.set(f.viewer.id, f);
+    else if (f.t === "bye") {
+      const gone = link.roster.get(f.viewer);
+      link.roster.delete(f.viewer);
+      // Our own bye: the page turned presence off.
+      if (gone?.self) link.joined = false;
+    } else {
+      const p = link.roster.get(f.viewer);
+      if (p && f.t === "status") p.status = f.status;
+      else if (p && f.t === "focus") p.focus = f.statement;
+    }
+    const s = this.host.store.byFile(link.file);
+    if (s) this.host.relay(s, f);
+  }
+
+  /** The socket is gone, or presence is off: the local page drops everyone it showed. */
+  private forget(link: Link): void {
+    link.joined = false;
+    const s = this.host.store.byFile(link.file);
+    for (const id of link.roster.keys()) if (s) this.host.relay(s, { v: SYNC_VERSION, t: "bye", viewer: id });
+    link.roster.clear();
+  }
+
+  /** The cached page row's `presence` (true when there is none yet). */
+  private cachedPresence(page: string): boolean {
+    const row = this.host.store.db.prepare("SELECT body FROM cloud_rows WHERE page_id = ? AND type = 'page' AND id = ?").get(page, page) as { body: string } | undefined;
+    if (!row) return true;
+    const parsed = JSON.parse(row.body) as { presence?: unknown };
+    return parsed.presence !== false;
+  }
+
   // ── frames ──
 
   private message(link: Link, text: string): void {
@@ -349,7 +467,7 @@ export class Peer {
       link.lastError = `${f.code}: ${f.message}`;
       this.host.log("sync-error", link.page, f.code, f.message);
     }
-    // Presence frames are for the presence ticket (RLM-315).
+    if (f.t === "hello" || f.t === "status" || f.t === "focus" || f.t === "bye") this.presenceTo(link, f);
   }
 
   private changes(link: Link, f: ReceivedChanges): void {
@@ -373,12 +491,19 @@ export class Peer {
     });
     link.lastError = "";
     const deleted = f.rows.some((r) => r.type === "page" && r.id === link.page && r.deleted);
+    const page = f.rows.find((r) => r.type === "page" && r.id === link.page);
+    if (page?.type === "page" && page.presence !== link.presence) {
+      link.presence = page.presence;
+      // A publish turned presence off: the service has sent `bye` for everyone and sends no more.
+      if (!page.presence) this.forget(link);
+    }
     if (!link.live && !f.more) {
       link.live = true;
       link.pullWanted = false;
       link.delay = this.firstDelay;
       for (const resolve of link.pulls.splice(0)) resolve();
     }
+    if (link.live) this.join(link);
     if (s && touched.length) this.host.changed(s, touched);
     if (deleted) return this.stop(link, "the page was deleted on the service", true);
     this.settle(link);

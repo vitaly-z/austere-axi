@@ -17,7 +17,7 @@ import type { WebSocket } from "ws";
 import { freePort } from "./port.ts";
 import { ownerHeaders } from "./owner.ts";
 import { SUBPROTOCOL, SYNC_VERSION, parseClientFrame, readProtocols } from "../src/shared/sync.ts";
-import type { AckFrame, MutationArgs, NoteItem, NoteRow, ReplyRow, Row } from "../src/shared/sync.ts";
+import type { AckFrame, ClientPresence, MutationArgs, NoteItem, NoteRow, PageRow, PresenceStatus, ReplyRow, Row, ServerPresence, ViewerHello } from "../src/shared/sync.ts";
 
 const tmp = (p: string) => fs.mkdtempSync(path.join(os.tmpdir(), p));
 const WORK = tmp("austere-peer-work-");
@@ -28,11 +28,20 @@ const page = (title: string) =>
 
 // ── stub page objects ──
 
+interface StubViewer {
+  /** null: a hosted reviewer the test plays, with no socket of its own. */
+  ws: WebSocket | null;
+  hello: ViewerHello;
+}
+
 interface StubPage {
   seq: number;
   rows: Map<string, Row>;
   acks: Map<string, AckFrame>;
   live: Set<WebSocket>;
+  viewers: Map<string, StubViewer>;
+  /** Presence frames the owner peer sent. */
+  heard: ClientPresence[];
 }
 
 const stub = {
@@ -49,12 +58,12 @@ const wss = new WebSocketServer({ noServer: true, handleProtocols: (p) => (p.has
 
 function newPage(): string {
   const id = crypto.randomBytes(16).toString("base64url");
-  stub.pages.set(id, { seq: 0, rows: new Map(), acks: new Map(), live: new Set() });
+  stub.pages.set(id, { seq: 0, rows: new Map(), acks: new Map(), live: new Set(), viewers: new Map(), heard: [] });
   return id;
 }
 
 /** Writes a row at the page's next seq and sends it to every live socket. */
-function put(id: string, row: Omit<NoteRow, "v" | "seq"> | Omit<ReplyRow, "v" | "seq">): Row {
+function put(id: string, row: Omit<NoteRow, "v" | "seq"> | Omit<ReplyRow, "v" | "seq"> | Omit<PageRow, "v" | "seq">): Row {
   const p = stub.pages.get(id) as StubPage;
   const full = { ...row, v: SYNC_VERSION, seq: ++p.seq } as Row;
   p.rows.set(`${full.type}:${full.id}`, full);
@@ -70,12 +79,69 @@ function addNote(id: string, author: string, items: NoteItem[], state: NoteRow["
 
 const rowsOf = (id: string) => [...(stub.pages.get(id) as StubPage).rows.values()];
 
+// Presence as the page object keeps it: viewers with a socket get every other viewer's frames.
+function toViewers(p: StubPage, frame: ServerPresence, except?: string) {
+  for (const [id, v] of p.viewers) if (id !== except && v.ws) v.ws.send(JSON.stringify(frame));
+}
+
+function presenceFrame(p: StubPage, ws: WebSocket, f: ClientPresence) {
+  p.heard.push(f);
+  const page = [...p.rows.values()].find((r): r is PageRow => r.type === "page");
+  if (page && !page.presence) return;
+  const mine = [...p.viewers.entries()].find(([, v]) => v.ws === ws);
+  if (f.t === "hello") {
+    const id = mine?.[0] ?? crypto.randomBytes(6).toString("base64url");
+    const hello: ViewerHello = { v: SYNC_VERSION, t: "hello", viewer: { id, name: "Owner", colour: "#334455", role: "owner" }, status: f.status, focus: mine?.[1].hello.focus ?? null, self: false };
+    p.viewers.set(id, { ws, hello });
+    for (const [other, v] of p.viewers) if (other !== id) ws.send(JSON.stringify(v.hello));
+    ws.send(JSON.stringify({ ...hello, self: true }));
+    return toViewers(p, hello, id);
+  }
+  if (!mine) return;
+  const [id, v] = mine;
+  if (f.t === "bye") {
+    p.viewers.delete(id);
+    return toViewers(p, { v: SYNC_VERSION, t: "bye", viewer: id }, id);
+  }
+  if (f.t === "status") {
+    v.hello.status = f.status;
+    return toViewers(p, { v: SYNC_VERSION, t: "status", viewer: id, status: f.status }, id);
+  }
+  v.hello.focus = f.statement;
+  toViewers(p, { v: SYNC_VERSION, t: "focus", viewer: id, statement: f.statement }, id);
+}
+
+/** A hosted reviewer joins page `id`; returns what it does next. */
+function hostedViewer(id: string, name: string) {
+  const p = stub.pages.get(id) as StubPage;
+  const vid = crypto.randomBytes(6).toString("base64url");
+  const hello: ViewerHello = { v: SYNC_VERSION, t: "hello", viewer: { id: vid, name, colour: "#aa3366", role: "reviewer" }, status: "viewing", focus: null, self: false };
+  p.viewers.set(vid, { ws: null, hello });
+  toViewers(p, hello, vid);
+  return {
+    id: vid,
+    status(status: PresenceStatus) {
+      hello.status = status;
+      toViewers(p, { v: SYNC_VERSION, t: "status", viewer: vid, status }, vid);
+    },
+    focus(statement: string | null) {
+      hello.focus = statement;
+      toViewers(p, { v: SYNC_VERSION, t: "focus", viewer: vid, statement }, vid);
+    },
+  };
+}
+
 function pageSocket(ws: WebSocket, id: string) {
   const p = stub.pages.get(id) as StubPage;
   stub.sockets.add(ws);
   ws.on("close", () => {
     p.live.delete(ws);
     stub.sockets.delete(ws);
+    const mine = [...p.viewers.entries()].find(([, v]) => v.ws === ws);
+    if (mine) {
+      p.viewers.delete(mine[0]);
+      toViewers(p, { v: SYNC_VERSION, t: "bye", viewer: mine[0] });
+    }
   });
   ws.on("message", (data) => {
     const parsed = parseClientFrame(data.toString());
@@ -87,6 +153,7 @@ function pageSocket(ws: WebSocket, id: string) {
       p.live.add(ws);
       return;
     }
+    if (f.t === "hello" || f.t === "status" || f.t === "focus" || f.t === "bye") return presenceFrame(p, ws, f);
     if (f.t !== "mutation") return;
     const key = `${f.clientId}:${f.n}`;
     const known = p.acks.get(key);
@@ -164,7 +231,8 @@ async function machine(pages: Record<string, { id: string; auto: boolean }>): Pr
       headers: { ...ownerHeaders(state), host: `127.0.0.1:${port}`, origin: `http://127.0.0.1:${port}`, "content-type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
-    return { status: res.status, data: (await res.json()) as Record<string, unknown> };
+    const text = await res.text();
+    return { status: res.status, data: (text ? JSON.parse(text) : {}) as Record<string, unknown> };
   };
   return { state, port, run, api };
 }
@@ -206,6 +274,36 @@ async function until<T>(what: string, fn: () => T | Promise<T>, ms = 10_000): Pr
 }
 
 const field = (out: string, name: string) => new RegExp(`^${name}: (.*)$`, "m").exec(out)?.[1];
+
+/** The owner's review page, as far as presence goes: its event stream's `viewer` events. */
+async function reviewPage(m: Machine, sid: string) {
+  const ctrl = new AbortController();
+  const res = await fetch(`http://127.0.0.1:${m.port}/s/${sid}/events`, { headers: { ...ownerHeaders(m.state), host: `127.0.0.1:${m.port}` }, signal: ctrl.signal });
+  const viewer: ServerPresence[] = [];
+  const reader = (res.body as ReadableStream<Uint8Array>).getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  void (async () => {
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) return;
+        buf += decoder.decode(value, { stream: true });
+        let cut;
+        while ((cut = buf.indexOf("\n\n")) >= 0) {
+          const block = buf.slice(0, cut);
+          buf = buf.slice(cut + 2);
+          const event = /^event: (.*)$/m.exec(block)?.[1];
+          const data = /^data: (.*)$/m.exec(block)?.[1];
+          if (event === "viewer" && data) viewer.push(JSON.parse(data) as ServerPresence);
+        }
+      }
+    } catch {
+      // aborted
+    }
+  })();
+  return { viewer, close: () => ctrl.abort() };
+}
 
 // ── tests ──
 
@@ -364,6 +462,78 @@ test("Discard goes out as discardNote, a row discarded upstream never reaches th
     assert.equal((db.prepare("SELECT COUNT(*) AS n FROM cloud_queue").get() as { n: number }).n, 0);
     db.close();
     assert.match(fs.readFileSync(path.join(m.state, "server.log"), "utf8"), /sync-stopped \S+ .*404/);
+  } finally {
+    await cleanup(m);
+  }
+});
+
+test("presence relay: hosted viewers reach the owner's review page; the owner's status and focus reach the hosted page; --no-presence keeps out", async () => {
+  const f = file("presence.html");
+  const quiet = file("quiet.html");
+  const id = newPage();
+  const off = newPage();
+  const pageRow: Omit<PageRow, "v" | "seq" | "id" | "presence"> = {
+    type: "page",
+    title: "x",
+    cliVersion: "0.9.0",
+    html: "0".repeat(64),
+    packs: [],
+    auto: false,
+    unlisted: false,
+    publishedAt: Date.now(),
+    expiresAt: Date.now() + 86400000,
+    deleted: false,
+  };
+  put(id, { ...pageRow, id, presence: true });
+  put(off, { ...pageRow, id: off, presence: false });
+  const m = await machine({ [f]: { id, auto: false }, [quiet]: { id: off, auto: false } });
+  try {
+    const sid = await open(m, f);
+    const p = stub.pages.get(id) as StubPage;
+
+    // The review page opens: the server's socket joins as the owner, and the page learns which viewer is itself.
+    const local = await reviewPage(m, sid);
+    await until("the owner's hello on the page object", () => p.heard.some((x) => x.t === "hello"));
+    const self = await until("our own hello, relayed", () => local.viewer.find((x): x is ViewerHello => x.t === "hello" && x.self));
+    assert.equal(self.viewer.role, "owner");
+
+    // A hosted viewer joins, starts writing, clicks a statement: all three show locally.
+    const ana = hostedViewer(id, "Ana");
+    ana.status("writing");
+    ana.focus("root");
+    await until("Ana's focus, relayed", () => local.viewer.some((x) => x.t === "focus" && x.viewer === ana.id && x.statement === "root"));
+    assert.ok(local.viewer.some((x) => x.t === "hello" && x.viewer.name === "Ana"));
+    assert.ok(local.viewer.some((x) => x.t === "status" && x.viewer === ana.id && x.status === "writing"));
+
+    // A local click goes to the hosted viewers, who outline it.
+    const posted = await m.api("POST", `/s/${sid}/presence`, { v: SYNC_VERSION, t: "focus", statement: "root" });
+    assert.equal(posted.status, 204);
+    await until("the owner's focus on the page object", () => p.heard.some((x) => x.t === "focus" && x.statement === "root"));
+    assert.equal(p.viewers.get(self.viewer.id)?.hello.focus, "root");
+
+    // A second tab gets the roster so far, with Ana's latest status and focus.
+    const second = await reviewPage(m, sid);
+    const roster = await until("the roster", () => second.viewer.find((x): x is ViewerHello => x.t === "hello" && x.viewer.id === ana.id));
+    assert.equal(roster.status, "writing");
+    assert.equal(roster.focus, "root");
+
+    // The last review page closes: the owner leaves the page.
+    local.close();
+    second.close();
+    await until("the owner gone from the page object", () => !p.viewers.has(self.viewer.id));
+
+    // A --no-presence page: pulled (its page row says so), never joined, and an open review page keeps no socket for it.
+    const quietSid = await open(m, quiet);
+    const q = await reviewPage(m, quietSid);
+    await until("the quiet page's row in the cache", () => {
+      const db = new DatabaseSync(path.join(m.state, "hub.db"), { readOnly: true });
+      const row = db.prepare("SELECT 1 FROM cloud_rows WHERE page_id = ? AND type = 'page'").get(off);
+      db.close();
+      return row;
+    });
+    await m.api("POST", `/s/${quietSid}/presence`, { v: SYNC_VERSION, t: "status", status: "viewing" });
+    assert.deepEqual((stub.pages.get(off) as StubPage).heard, []);
+    q.close();
   } finally {
     await cleanup(m);
   }

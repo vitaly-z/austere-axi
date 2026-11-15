@@ -25,6 +25,8 @@ import { reviewerItem } from "./items.ts";
 import { hubPage, notesPage } from "./hub-page.ts";
 import { splitSpec } from "../shared/packs-meta.ts";
 import { Peer } from "./peer.ts";
+import { parseClientFrame } from "../shared/sync.ts";
+import type { ServerPresence } from "../shared/sync.ts";
 import crypto from "node:crypto";
 import zlib from "node:zlib";
 
@@ -285,6 +287,10 @@ export async function runServer({
       wake(s);
       broadcastPresence(s);
     },
+    viewing: (s) => Array.from(clients.get(s.id) || []).some((c) => c.viewer.role === "owner"),
+    relay: (s, frame) => {
+      for (const c of Array.from(clients.get(s.id) || [])) if (c.viewer.role === "owner") sseWrite(clients.get(s.id) as Set<SseClient>, c, viewerEvent(frame));
+    },
   });
   // Render errors already sent per session, for one revision; a repeat or a second tab adds nothing.
   const renderReported = new Map<string, { revision: number; keys: Set<string> }>();
@@ -462,6 +468,11 @@ export async function runServer({
 
   function broadcastPresence(s: Session): void {
     broadcast(s.id, "presence", { presence: presence(s), status: s.status, endedBy: s.endedBy, closed: Boolean(s.closedAt), unread: store.unread(s).length });
+  }
+
+  /** A hosted viewer's presence frame for the owner's review page, unchanged. */
+  function viewerEvent(frame: ServerPresence): string {
+    return `event: viewer\ndata: ${JSON.stringify(frame)}\n\n`;
   }
 
   function broadcastTranscript(s: Session, entries: TranscriptEntry[]): void {
@@ -1244,6 +1255,11 @@ export async function runServer({
       let set = clients.get(s.id);
       if (!set) clients.set(s.id, (set = new Set()));
       set.add(client);
+      // The owner sees who is on the hosted page (Q17): the roster so far, then each change.
+      if (!reviewer) {
+        for (const hello of peer.roster(s)) res.write(viewerEvent(hello));
+        peer.watch(s);
+      }
       browserSeen.add(s.id);
       clearTimeout(graceTimers.get(s.id));
       graceTimers.delete(s.id);
@@ -1251,6 +1267,7 @@ export async function runServer({
       res.on("close", () => {
         clearInterval(hb);
         clients.get(s.id)?.delete(client);
+        if (!reviewer) peer.unwatch(s);
         armGrace(s);
       });
       return;
@@ -1344,6 +1361,13 @@ export async function runServer({
         broadcastPresence(s);
       }
       return send(res, 200, { ok: true });
+    }
+    if (sub === "/presence" && req.method === "POST") {
+      // The owner's own status and focus for the hosted page's viewers; nothing happens when the file is not published.
+      const parsed = parseClientFrame(await readBody(req, 4096));
+      if (!parsed.ok || parsed.value.t === "mutation" || parsed.value.t === "pull") return send(res, 400, { error: "a presence frame is expected" });
+      peer.presenceFrom(s, parsed.value);
+      return send(res, 204, "");
     }
     if (sub === "/bye" && req.method === "POST") {
       byeAt.set(s.id, Date.now());
